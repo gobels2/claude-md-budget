@@ -255,6 +255,26 @@ class RuleTest(ProjectCase):
             with self.subTest(fields):
                 self.assertEqual(self.frontmatter_messages(fields + '\npaths:\n  - "src/*.py"'), [])
 
+    def test_list_on_more_than_one_line_is_read(self):
+        self.write("src/a/b.ts", "")
+        self.write("lib/c.py", "")
+        for value in ('[\n  "src/**/*.ts",\n  "lib/*.py"\n]', '[\n  "src/**/*.ts",\n  "lib/*.py",\n]',
+                      '["src/**/*.ts",\n  "lib/*.py"]', '[\n  src/**/*.ts,\n  lib/*.py\n  ]',
+                      '[\n  "src/**/*.ts"\n  , "lib/*.py"\n]', '[\n  "src/**/*.ts",\n\n  "lib/*.py"\n\n]',
+                      '\n  [\n    "src/**/*.ts",\n    "lib/*.py"\n  ]'):
+            with self.subTest(value):
+                self.write(".claude/rules/web.md", f"---\npaths: {value}\n---\nText.\n")
+                result = self.report()
+                self.assertTrue(result["ok"], result["findings"])
+                scoped = [f for f in result["files"] if f["loads"] == "on demand"]
+                self.assertEqual(scoped[0]["paths"], ["src/**/*.ts", "lib/*.py"])
+
+    def test_map_on_more_than_one_line_is_read(self):
+        for field in ("x: {\n  a: 1,\n  b: 2\n}", "x: {\n  a: 1,\n  b: 2,\n}", "x: {a: 1,\n  b: 2}",
+                      "x: {\n  a: [\n    1,\n    2\n  ],\n  b:\n    2\n}"):
+            with self.subTest(field):
+                self.assertEqual(self.frontmatter_messages(field + '\npaths:\n  - "src/*.py"'), [])
+
     def test_plain_value_in_a_list_or_map_cannot_start_with_a_block_sign(self):
         for field in ("engines: {node: >=18}", "python: [>=3.11]", "python: [>=3.11, <4]", "x: [|a]", "x: {>a: 1}"):
             with self.subTest(field):
@@ -263,14 +283,22 @@ class RuleTest(ProjectCase):
                 self.assertIn("needs quotes", messages[0])
 
     def test_list_that_never_closes_is_named_as_broken(self):
-        messages = self.frontmatter_messages('tags: [a, b\npaths:\n  - "src/*.py"')
-        self.assertIn("The rule loads in every session", messages[0])
+        for fields in ('tags: [a, b\npaths:\n  - "src/*.py"', 'tags: [a, b\npaths: ["src/*.py"]',
+                       'x: {a: 1\npaths: ["src/*.{py,pyi}"]', 'x: [a, "b\npaths: [src/*.py]'):
+            with self.subTest(fields):
+                messages = self.frontmatter_messages(fields)
+                self.assertIn("does not close", messages[0])
+                self.assertIn("The rule loads in every session", messages[0])
 
     def test_yaml_that_the_tool_cannot_read_is_never_passed(self):
         for fields in ('paths:\n  -\n    "src/*.py"', 'paths: "src/\\x41.py"', 'x: &a b\npaths: "src/*.py"',
                        'x: !tag b\npaths: "src/*.py"', "x: " + "[" * 5000, 'x: [a\n  b]\npaths: "src/*.py"',
                        'x: {a\n  : 1}\npaths: "src/*.py"', 'x: {"a"\n  : 1}\npaths: "src/*.py"',
-                       'paths: [\n  "src/*.py",\n\n  "src/a.*"\n]', 'x: [a,\nb]\npaths: "src/*.py"',
+                       'x: [a,\nb]\npaths: "src/*.py"', 'x: [a, # c\n  b]\npaths: "src/*.py"',
+                       'x: << # c\npaths: "src/*.py"', 'x: = # c\npaths: "src/*.py"',
+                       'x: <<\npaths: "src/*.py"', 'x: [<<]\npaths: "src/*.py"', 'x: {<<: 1}\npaths: "src/*.py"',
+                       'x: [b: {c: 1}]\npaths: "src/*.py"', 'x: [b: [c]]\npaths: "src/*.py"',
+                       'x: {a: 1, a: 2}\npaths: "src/*.py"',
                        'paths: {a: b}', 'x: 1\nx: 2\npaths: "src/*.py"'):
             with self.subTest(fields):
                 messages = self.frontmatter_messages(fields)

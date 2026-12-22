@@ -135,6 +135,13 @@ class NotReadError(FrontmatterError):
         return f"this tool cannot read {super().__str__()}"
 
 
+class UnclosedError(FrontmatterError):
+    """The text ends inside a list or map in brackets. The next line can hold the rest."""
+
+    def __init__(self, text):
+        super().__init__(f"a list or map does not close: {text}")
+
+
 def check_end(rest, text):
     """Only a comment can follow the end of a value."""
     if rest.startswith("#"):
@@ -143,9 +150,13 @@ def check_end(rest, text):
         raise FrontmatterError(f"text after the end of the value: {text}")
 
 
+def quoted_pattern(text):
+    return DOUBLE_QUOTED if text[0] == '"' else SINGLE_QUOTED
+
+
 def read_quoted(text):
     """Return (value, rest) for a text that starts with a quote."""
-    match = (DOUBLE_QUOTED if text[0] == '"' else SINGLE_QUOTED).match(text)
+    match = quoted_pattern(text).match(text)
     if not match:
         raise FrontmatterError(f"the quote never closes: {text}")
     value, rest = match[1], text[match.end():]
@@ -165,11 +176,13 @@ def read_plain(text):
     """A value with no quotes, on one line. None for a YAML null."""
     if text[0] in "*@`%],}|>":
         raise FrontmatterError(f"a value that starts with `{text[0]}` needs quotes: {text}")
-    if text[0] in "&!" or re.match(r"[?](\s|$)", text) or text == "=":
+    if text[0] in "&!" or re.match(r"[?](\s|$)", text):
         raise NotReadError(f"a value that starts with `{text[0]}`: {text}")
     if re.match(r"-(\s|$)", text):
         raise FrontmatterError(f"a list item cannot be on the line of its key: {text}")
     value = re.split(r"[ ]#", text, maxsplit=1)[0].rstrip()
+    if value in ("=", "<<"):
+        raise NotReadError(f"the value `{value}`, it has a special meaning")
     if re.search(r":([ ]|$)", value):
         raise FrontmatterError(f"a value with a colon and a space needs quotes: {value}")
     return None if value in ("~", "null", "Null", "NULL") else value
@@ -192,7 +205,7 @@ class FlowReader:
         if rest[:1] == "[":
             return self.collection("]", self.value)
         if rest[:1] == "{":
-            return dict(self.collection("}", self.pair))
+            return self.map()
         return self.scalar()
 
     def collection(self, close, read_item):
@@ -204,19 +217,30 @@ class FlowReader:
             after = self.rest()[:1]
             if after == ",":
                 self.at += 1
-            elif after in ("#", ":") or (after and "\n" in self.text[end:self.at]):
+            elif not after:
+                raise UnclosedError(self.text)
+            elif after != close and (after in "#:" or "\n" in self.text[end:self.at]):
                 raise NotReadError(f"a comment, a `:` or a value of more than one line in a list or map: {self.text}")
             elif after != close:
-                raise FrontmatterError(f"cannot find the `{close}` of a list or map. Put each value in quotes: "
-                                       f"{self.text}")
+                raise FrontmatterError(f"a value in a list or map needs quotes, or a `{close}` is missing: {self.text}")
         self.at += 1
         return items
+
+    def map(self):
+        fields = {}
+        for key, value in self.collection("}", self.pair):
+            if key in fields:
+                raise NotReadError(f"the key `{key}`, it is there twice: {self.text}")
+            fields[key] = value
+        return fields
 
     def pair(self):
         key = self.scalar(end=r":(?=[ \n])")
         end = self.at
-        colon = re.match(r":[ \n]", self.rest())
-        if not colon or "\n" in self.text[end:self.at]:
+        rest = self.rest()
+        if rest in ("", ":"):
+            raise UnclosedError(self.text)
+        if not re.match(r":[ \n]", rest) or "\n" in self.text[end:self.at]:
             raise NotReadError(f"a map entry that is not `key: value`: {self.text}")
         self.at += 1
         if self.rest()[:1] in (",", "}"):
@@ -226,18 +250,33 @@ class FlowReader:
     def scalar(self, end="(?!)"):
         rest = self.rest()
         if rest[:1] in ('"', "'"):
+            if not quoted_pattern(rest).match(rest):
+                raise UnclosedError(self.text)
             value, left = read_quoted(rest)
             self.at = len(self.text) - len(left)
             return value
         if rest[:1] in ("#", "&", "!", "?"):
             raise NotReadError(f"a value that starts with `{rest[0]}` in a list or map: {self.text}")
         plain = re.match(rf"(?:(?!{end})[^,\[\]{{}}\n])*", rest)[0]
-        if not plain.strip() or rest[len(plain):len(plain) + 1] in ("[", "{", ""):
-            raise FrontmatterError(f"a list or map does not close, or a value in it needs quotes: {self.text}")
-        self.at += len(plain)
-        if plain[0] in "#?:-" or re.search(r"[ ]#|:([ ]|$)|[?]", plain):
+        if len(plain) == len(rest):
+            raise UnclosedError(self.text)
+        if plain and (plain[0] in "?:-" or re.search(r"[ ]#|:([ ]|$)|[?]", plain)):
             raise NotReadError(f"the value `{plain.strip()}` in a list or map. Put it in quotes: {self.text}")
+        if not plain.strip() or rest[len(plain)] in "[{":
+            raise FrontmatterError(f"a value in a list or map is empty or needs quotes: {self.text}")
+        self.at += len(plain)
         return read_plain(plain.strip())
+
+
+def brackets_close(text):
+    """True when the first bracket of the text can have its closing bracket in the text."""
+    for candidate in (text, re.sub(rf"{DOUBLE_QUOTED.pattern}|{SINGLE_QUOTED.pattern}", "", text)):
+        depth = 0
+        for char in candidate:
+            depth += (char in "[{") - (char in "]}")
+            if depth == 0:
+                return True
+    return False
 
 
 class FrontmatterReader:
@@ -280,7 +319,7 @@ class FrontmatterReader:
     def split_key(text):
         """(key, rest) for `key: rest`, or None."""
         if text[0] in "\"'":
-            closed = (DOUBLE_QUOTED if text[0] == '"' else SINGLE_QUOTED).match(text)
+            closed = quoted_pattern(text).match(text)
             if closed and re.match(r"[ ]*:([ ]|$)", text[closed.end():]):
                 key, rest = read_quoted(text)
                 return key, rest.lstrip(" ")[1:].strip(" ")
@@ -365,30 +404,32 @@ class FrontmatterReader:
 
     def with_open_quote(self, text):
         """The text. When its quote closes on a later line, raise NotReadError and not "never closes"."""
-        closed = (DOUBLE_QUOTED if text[0] == '"' else SINGLE_QUOTED).match(text)
-        if not closed and any(text[0] in line for line in self.lines[self.at:]):
+        if not quoted_pattern(text).match(text) and any(text[0] in line for line in self.lines[self.at:]):
             raise NotReadError(f"a quoted value that does not close on its line: {text}")
         return text
 
     def flow(self, text, parent):
-        """Add lines until the list or map closes."""
+        """Add lines until the list or map closes. Only a closing bracket can have the indent of the key."""
         while True:
             reader = FlowReader(text)
             try:
                 value = reader.value()
                 break
-            except FrontmatterError:
-                line = self.lines[self.at] if self.at < len(self.lines) else ""
-                indent = len(line) - len(line.lstrip())
-                if not line or indent < parent or (indent == parent and line.strip()[0] not in "]}"):
-                    close = "]" if text[0] == "[" else "}"
-                    if any(close in later for later in self.lines[self.at:]):
-                        raise NotReadError(f"a list or map with an empty line or a line with no indent: {text}")
+            except UnclosedError:
+                while self.at < len(self.lines) and not self.lines[self.at]:
+                    self.at += 1
+                later = self.lines[self.at:]
+                if not later:
                     raise
-                text += "\n" + line.strip()
+                line = later[0].lstrip(" ")
+                indent = len(later[0]) - len(line)
+                if indent < parent or (indent == parent and line[0] not in "]}"):
+                    if brackets_close("\n".join([text, *later])):
+                        raise NotReadError(f"a line with no indent inside a list or map: {line}") from None
+                    raise
+                text += "\n" + line
                 self.at += 1
-        rest = text[reader.at:]
-        check_end(rest, text)
+        check_end(text[reader.at:], text)
         return value
 
     def block_text(self, text, parent):

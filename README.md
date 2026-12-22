@@ -208,7 +208,10 @@ Put a package name such as `@types/node` in backticks. Outside backticks it has 
 - It does not look for a `CLAUDE.md` or a `.claude/rules/` in subfolders. Run it again with another `--root` for those.
 - It does not follow imports inside a rule that has `paths`.
 - It does not follow a folder in `.claude/rules/` that is a symbolic link.
-- It does not read all of YAML. It reads maps, lists, quoted text and block text. For another form, it fails with "this tool cannot read", also when the YAML is valid. Examples: an anchor, a tag, a key that is there twice, a list item on the line after its `-`, an empty line inside `[ ]`, and an escape such as `\x41`.
+- It does not read all of YAML. It reads maps, lists, quoted text and block text. For another form, it fails with "this tool cannot read", also when the YAML is valid. Examples:
+  - An anchor, a tag, the merge key `<<`, or a key that is there twice.
+  - A list item on the line after its `-`, a quoted text on more than one line, or an escape such as `\x41`.
+  - Inside `[ ]` or `{ }`: a comment, a value on more than one line, a `key: value` in a list, or a line that has no more indent than its key. A closing bracket can have the indent of its key.
 - It cannot see if Claude loaded a rule. The [`InstructionsLoaded` hook](https://code.claude.com/docs/en/hooks#instructionsloaded) logs that.
 - Some details are not documented. The tool selects one reading, and Claude Code can be different:
   - A pattern that names a folder with no wildcard, such as `src/api`, matches no file. Write `src/api/**/*`.
