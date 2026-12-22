@@ -1,0 +1,32 @@
+# Copy this file to the root of your project as `claude-md-budget.toml`.
+# Each key is optional. The values below are the defaults.
+
+# Characters in one file. 40000 is where the /status warning starts with a 200K context window.
+# https://code.claude.com/docs/en/memory#my-claude-md-is-too-large
+max_file_chars = 40000
+
+# Characters in all files that load in every session, added up. 0 turns this check off.
+# The documentation names a combined limit but gives no number, so choose your own.
+max_total_chars = 0
+
+# Lines in each file of `always_loaded`. Over this number the tool prints a warning and still passes.
+# https://code.claude.com/docs/en/memory#write-effective-instructions
+warn_lines = 200
+
+# The files that Claude Code loads at the start. The first one is the root file for `must_stay_in_root`.
+# Their @path imports and the rules with no `paths` are added by the tool.
+always_loaded = ["CLAUDE.md"]
+
+# The folder of the rule files. A pattern in `paths` starts at the folder that holds `.claude`.
+rules_dir = ".claude/rules"
+
+# true: a rule file with no `paths` fails, unless it is in `always_on_rules`.
+require_paths = true
+
+# Rule files that load in every session on purpose. A path from the project or from `rules_dir`.
+# Example: ["security.md"]
+always_on_rules = []
+
+# Headings or phrases that must stay in the root file. A heading needs its # marks and must match the whole line.
+# Example: ["## Never", "ask before a refund"]
+must_stay_in_root = []

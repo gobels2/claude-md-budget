@@ -1,0 +1,7 @@
+# The budget of the example project. The same file is used for the "before" run.
+max_total_chars = 4000
+must_stay_in_root = [
+    "## Never",
+    "Never charge a card, send an e-mail or change the live database from a session.",
+    "Always ask before a refund",
+]
