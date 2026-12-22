@@ -4,7 +4,7 @@ A check for people who use Claude Code every day: it fails when `CLAUDE.md` grow
 
 Português: [README.pt-BR.md](README.pt-BR.md)
 
-![On the left, one long CLAUDE.md fails the check. On the right, a short CLAUDE.md with three rule files passes](assets/cover.png)
+![Two results, one above the other: one long CLAUDE.md fails the check, then a short CLAUDE.md with rule files passes](assets/cover.png)
 
 Point it at a project and it will:
 
@@ -33,6 +33,7 @@ I read these facts in the official documentation on 2026-12-21. Several of them 
 | Fact | Source |
 |---|---|
 | `CLAUDE.md` in the working directory and in the directories above it loads at the start. One in a subfolder loads when Claude works with a file there. | [How CLAUDE.md files load](https://code.claude.com/docs/en/memory#how-claude-md-files-load) |
+| The project file can be `CLAUDE.md` or `.claude/CLAUDE.md`. `CLAUDE.local.md` holds your personal notes for the project and loads at the start too. | [Choose where to put CLAUDE.md files](https://code.claude.com/docs/en/memory#choose-where-to-put-claude-md-files) |
 | A file imported with `@path` loads together with the file that imports it. It organizes the text and saves no context. | [Write effective instructions](https://code.claude.com/docs/en/memory#write-effective-instructions) |
 | Imports go four hops deep at most. An import in a code span or a fenced code block is skipped. On Windows, an import path with backslashes between folders is not loaded. | [Import additional files](https://code.claude.com/docs/en/memory#import-additional-files) |
 | A rule file with no `paths` loads at the start. | [Set up rules](https://code.claude.com/docs/en/memory#set-up-rules) |
@@ -40,7 +41,7 @@ I read these facts in the official documentation on 2026-12-21. Several of them 
 | If the YAML of a rule does not parse, the rule loads as if it had no `paths`. | [Rule frontmatter reference](https://code.claude.com/docs/en/memory#rule-frontmatter-reference) |
 | The target is under 200 lines for each `CLAUDE.md`. | [Write effective instructions](https://code.claude.com/docs/en/memory#write-effective-instructions) |
 | With a 200K context window, `/status` shows a warning from 40,000 characters in one file. A second warning is about all files added up, and the page gives no number for it. | [My CLAUDE.md is too large](https://code.claude.com/docs/en/memory#my-claude-md-is-too-large) |
-| With the same window, 40,000 characters is also the limit of one rule file that loads on demand. Claude receives only the start of a larger one. | [Claude ignores the end of my subdirectory CLAUDE.md](https://code.claude.com/docs/en/memory#claude-ignores-the-end-of-my-subdirectory-claude-md) |
+| With the same window, 40,000 characters is also the limit of one rule file that loads on demand. Claude receives only the start of a larger one. With a 1M window, that limit is 200,000 characters on Claude Opus 4.6 and Claude Sonnet 4.6, and 150,000 on later models. | [Claude ignores the end of my subdirectory CLAUDE.md](https://code.claude.com/docs/en/memory#claude-ignores-the-end-of-my-subdirectory-claude-md) |
 | After `/compact`, the `CLAUDE.md` of the project root is read again from disk. A rule with `paths` comes back only on demand. | [What survives compaction](https://code.claude.com/docs/en/context-window#what-survives-compaction) |
 
 The last row is the reason for `must_stay_in_root`. A rule that must hold at any time ("never charge a card") belongs in the root file, not in a file that may not be loaded.
@@ -64,7 +65,7 @@ Loads in every session
 
 FAIL  TOTAL_OVER_BUDGET    5220 characters load in every session, the budget is 4000
 
-8 checks passed, 1 failed, 0 off, 0 warnings
+9 checks passed, 1 failed, 0 off, 0 warnings
 ```
 
 **After.** The same rules, in four files. The [root file](example/after/CLAUDE.md) keeps the commands, the layout, the style and the "Never" list. Each other part is a rule with its own `paths`:
@@ -93,7 +94,7 @@ Loads with a matching file
     1161 chars    27 lines  .claude/rules/emails.md
     1354 chars    32 lines  .claude/rules/stock.md
 
-9 checks passed, 0 failed, 0 off, 0 warnings
+10 checks passed, 0 failed, 0 off, 0 warnings
 ```
 
 ![The two runs in a terminal: the first ends with 1 failed, the second with 0 failed](assets/before-after.png)
@@ -112,7 +113,7 @@ cd claude-md-budget
 python check_claude_md.py --root example/after
 ```
 
-The last line ends with `9 checks passed, 0 failed, 0 off, 0 warnings`.
+The last line ends with `10 checks passed, 0 failed, 0 off, 0 warnings`.
 
 To use it in a project, copy `check_claude_md.py` into that project. It is one file with no dependency.
 
@@ -142,7 +143,7 @@ It asks nothing and it changes no file. The result goes to the terminal. `--json
 |---|---|
 | 0 | All checks pass. A warning does not change this. |
 | 1 | A check failed. |
-| 2 | The config is bad, or there is no `CLAUDE.md`. |
+| 2 | The config is bad, or there is no `CLAUDE.md` and no `.claude/CLAUDE.md`. |
 
 ### In CI
 
@@ -167,11 +168,11 @@ Copy [claude-md-budget.example.toml](claude-md-budget.example.toml) to the root 
 
 | Key | Default | What it does |
 |---|---|---|
-| `max_file_chars` | `40000` | The limit for each `CLAUDE.md`, import and rule file. |
+| `max_file_chars` | `40000` | The limit for each `CLAUDE.md`, import and rule file. If your team works with a 1M window only, set the limit of your model here. |
 | `max_total_chars` | `0` (off) | The budget for all text that loads in every session. Start with your number of today. |
 | `warn_lines` | `200` | Over this number of lines, a `CLAUDE.md` gets a warning. |
-| `always_loaded` | `["CLAUDE.md"]` | The files to start from. The first one is the root file. |
-| `rules_dir` | `".claude/rules"` | The folder of the rule files. |
+| `always_loaded` | `["CLAUDE.md"]` | The files to start from. The first one is the root file. `.claude/CLAUDE.md` is added when it exists. |
+| `rules_dir` | `".claude/rules"` | The folder of the rule files. A folder that you set here must exist, or the exit code is 2. |
 | `require_paths` | `true` | A rule with no `paths` fails. |
 | `always_on_rules` | `[]` | Rules that load in every session on purpose. They count in the total. |
 | `must_stay_in_root` | `[]` | Headings or phrases that the root file must keep. |
@@ -183,31 +184,44 @@ Copy [claude-md-budget.example.toml](claude-md-budget.example.toml) to the root 
 | `FILE_OVER_LIMIT` | One file has more characters than `max_file_chars`. |
 | `TOTAL_OVER_BUDGET` | The files that load in every session have more characters than `max_total_chars`. |
 | `RULE_NO_PATHS` | A rule has no `paths` and is not in `always_on_rules`. |
-| `FRONTMATTER_INVALID` | The YAML of a rule does not parse. A common cause is `- **/*.py` with no quotes. |
+| `FRONTMATTER_INVALID` | The YAML of a rule does not parse, or this tool cannot read it. One cause is `- **/*.py` with no quotes. |
 | `DEAD_PATTERN` | A pattern matches no file of the project. |
 | `ROOT_ANCHOR_MISSING` | A heading or phrase of `must_stay_in_root` left the root file. |
-| `IMPORT_NOT_FOUND` | An `@path` import points to no file. |
+| `IMPORT_NOT_FOUND` | An `@path` import points to no file, or the letter case is wrong. |
 | `IMPORT_BACKSLASH` | An import path has backslashes between folders. |
 | `IMPORT_TOO_DEEP` | An import is more than four hops away. |
+| `NOT_UTF8` | A file is not UTF-8 text. It is not counted and not checked. |
 
-Two more lines are warnings: `FILE_LONG` for `warn_lines`, and `IMPORT_OUTSIDE` for an import that leaves the project, such as `@~/.claude/mine.md`. The tool does not read that file and does not count it.
+Three more lines are warnings:
+
+- `FILE_LONG`: a file has more lines than `warn_lines`.
+- `IMPORT_OUTSIDE`: an import leaves the project or has a full path, such as `@~/.claude/mine.md`. The tool does not read that file and does not count it.
+- `LOCAL_NOT_COUNTED`: there is a `CLAUDE.local.md`, and it is not in `always_loaded`.
+
+Put a package name such as `@types/node` in backticks. Outside backticks it has the form of an import, because [import parsing skips only code spans and fenced code blocks](https://code.claude.com/docs/en/memory#import-additional-files), and the check fails with `IMPORT_NOT_FOUND`.
 
 ## What it does not do
 
 - It counts characters, not tokens.
 - It sees one project. It does not see your user files in `~/.claude`, a managed policy file or a `CLAUDE.md` in a folder above.
+- It does not count `CLAUDE.local.md`, because CI does not have that personal file. It prints a warning. To count it on your computer, add it to `always_loaded`. Where the file does not exist, that config gives exit code 2.
 - It does not look for a `CLAUDE.md` or a `.claude/rules/` in subfolders. Run it again with another `--root` for those.
 - It does not follow imports inside a rule that has `paths`.
 - It does not follow a folder in `.claude/rules/` that is a symbolic link.
-- It reads the part of YAML that a rule needs, not all of YAML.
+- It does not read all of YAML. It reads maps, lists, quoted text and block text. For another form, it fails with "this tool cannot read", also when the YAML is valid. Examples: an anchor, a tag, a key that is there twice, a list item on the line after its `-`, and an escape such as `\x41`.
 - It cannot see if Claude loaded a rule. The [`InstructionsLoaded` hook](https://code.claude.com/docs/en/hooks#instructionsloaded) logs that.
-- Some details are not documented, and the tool selects the strict reading. A pattern that names a folder with no wildcard, such as `src/api`, matches no file: write `src/api/**/*`. Upper and lower case must match. An import counts only at the start of a line or after a space, and a full stop or comma at its end is ignored.
+- Some details are not documented. The tool selects one reading, and Claude Code can be different:
+  - A pattern that names a folder with no wildcard, such as `src/api`, matches no file. Write `src/api/**/*`.
+  - A pattern with `./` at the start matches no file. Write `src/**/*.ts`, not `./src/**/*.ts`.
+  - Upper and lower case must match, in patterns, in imports and in the name `CLAUDE.md`. Windows and Linux give the same answer.
+  - An import counts only at the start of a line or after a space. A full stop or comma at its end is ignored.
+  - An import inside an HTML comment is followed. Its file is counted, and an absent file fails the check.
 
 ## How it works
 
-The count is decoded characters, after the BOM is removed and with each CRLF counted as LF, so Windows and Linux give the same number. Frontmatter and HTML comments are in the count.
+The count is decoded characters, after the BOM is removed and with each CRLF counted as LF, so Windows and Linux give the same number. Frontmatter and HTML comments are in the count. Claude Code [removes block-level HTML comments](https://code.claude.com/docs/en/memory#how-claude-md-files-load) from `CLAUDE.md`, and the [frontmatter of a rule](https://code.claude.com/docs/en/memory#rule-frontmatter-reference), before Claude sees the text. So the total can be higher than what Claude receives.
 
-The files of the project come from `git ls-files`, so a file that only exists on your computer does not keep a pattern alive. With no git, the tool walks the folder and skips `.git` and `node_modules`.
+The files of the project come from `git ls-files`, so a file that git does not know does not keep a pattern alive. A tracked file that is gone from the disk does not count either. With no git, the tool walks the folder and skips `.git` and `node_modules`.
 
 A pattern starts at the folder that holds `.claude`. A pattern with no slash, such as `*.md`, matches at any depth, as in the [documentation](https://code.claude.com/docs/en/memory#path-specific-rules).
 

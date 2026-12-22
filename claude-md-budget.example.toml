@@ -15,10 +15,12 @@ warn_lines = 200
 
 # The files that Claude Code loads at the start. The first one is the root file for `must_stay_in_root`.
 # Their @path imports and the rules with no `paths` are added by the tool.
+# .claude/CLAUDE.md is added too, when it exists. CLAUDE.local.md is not: add it here to count it.
 always_loaded = ["CLAUDE.md"]
 
 # The folder of the rule files. A pattern in `paths` starts at the folder that holds `.claude`.
-rules_dir = ".claude/rules"
+# Remove the first # to set it. A folder that you set here must exist.
+# rules_dir = ".claude/rules"
 
 # true: a rule file with no `paths` fails, unless it is in `always_on_rules`.
 require_paths = true

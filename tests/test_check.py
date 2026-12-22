@@ -68,7 +68,11 @@ class ExampleTest(unittest.TestCase):
 
     def test_example_config_holds_the_defaults(self):
         path = REPO / "claude-md-budget.example.toml"
-        self.assertEqual(tool.load_config(path), tool.DEFAULTS)
+        self.assertEqual({**tool.DEFAULTS, **tool.load_config(path)}, tool.DEFAULTS)
+        text = path.read_text(encoding="utf-8")
+        for key in tool.DEFAULTS:
+            self.assertRegex(text, rf"(?m)^(# )?{key} = ")
+        self.assertIn(f'# rules_dir = "{tool.DEFAULTS["rules_dir"]}"', text)
 
     def test_readme_shows_the_real_output_of_both_runs(self):
         before = run("example/before", "--config", str(REPO / "example/after/claude-md-budget.toml")).out
@@ -188,6 +192,35 @@ class RuleTest(ProjectCase):
         git("add", "src/a.py")
         self.assertEqual(self.statuses()["DEAD_PATTERN"], "pass")
 
+    def test_moved_file_that_is_not_staged_does_not_keep_a_pattern_alive(self):
+        if not shutil.which("git"):
+            self.skipTest("git is not on PATH")
+        self.write(".claude/rules/py.md", rule("src/*.py"))
+        self.write("src/a.py", "")
+        for args in (["init", "-q"], ["add", "."]):
+            subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
+        self.assertEqual(self.statuses()["DEAD_PATTERN"], "pass")
+        (self.root / "src").rename(self.root / "lib")
+        self.assertEqual(self.statuses()["DEAD_PATTERN"], "fail")
+
+    def test_rules_dir_that_does_not_exist_is_exit_2(self):
+        self.write(".claude/rules/tone.md", "Be kind.\n")
+        for name in (".claude/rulse", ".claude/Rules"):
+            with self.subTest(name):
+                result = self.run_with(f'rules_dir = "{name}"')
+                self.assertEqual(result.code, 2)
+                self.assertIn(name, result.err)
+
+    def test_project_with_no_rules_folder_passes(self):
+        self.assertEqual(self.run_with().code, 0)
+
+    def test_dead_pattern_message_claims_only_what_the_tool_knows(self):
+        self.write("src/a.ts", "")
+        self.write(".claude/rules/web.md", rule("./src/*.ts"))
+        out = self.run_with().out
+        self.assertIn("matches no file by this tool's reading", out)
+        self.assertNotIn("never loads", out)
+
     def test_walk_without_git_skips_node_modules(self):
         self.write("node_modules/pkg/index.js", "")
         self.write(".claude/rules/js.md", rule("**/*.js"))
@@ -203,9 +236,31 @@ class RuleTest(ProjectCase):
         self.assertEqual(result.code, 1)
         found = re.findall(r"FRONTMATTER_INVALID\s+(\S+):", result.out)
         names = sorted(p.name for p in (FIXTURES / "bad-frontmatter/.claude/rules").glob("*.md"))
-        self.assertEqual(len(names), 5)
+        self.assertEqual(len(names), 12)
         self.assertEqual(sorted(Path(f).name for f in found), names)
         self.assertNotIn("RULE_NO_PATHS", result.out)
+
+    def frontmatter_messages(self, fields):
+        self.write("src/a.py", "")
+        self.write(".claude/rules/py.md", f"---\n{fields}\n---\nText.\n")
+        return [f["message"] for f in self.report()["findings"] if f["id"] == "FRONTMATTER_INVALID"]
+
+    def test_valid_yaml_in_other_fields_is_accepted(self):
+        for fields in ("don't: x", "description: it's fine\n  and goes on", 'tags: [a, "b, c", [d]]  # note',
+                       "map: {a: 1, b: [x, y]}", "hooks:\n  - name: a\n    run: b\n  - name: c", "a:\n  b:\n    c: d",
+                       "note: |\n  a: b: c\n\n  [open", "list:\n- a\n- b", "url: https://example.com/a#b",
+                       "empty:", "tags: [\n  a,\n  b,\n]", "text:\n  on the next line"):
+            with self.subTest(fields):
+                self.assertEqual(self.frontmatter_messages(fields + '\npaths:\n  - "src/*.py"'), [])
+
+    def test_yaml_that_the_tool_cannot_read_is_never_passed(self):
+        for fields in ('paths:\n  -\n    "src/*.py"', 'paths: "src/\\x41.py"', 'x: &a b\npaths: "src/*.py"',
+                       'x: !tag b\npaths: "src/*.py"', "x: " + "[" * 5000, 'x: [a\n  b]\npaths: "src/*.py"', 'paths: {a: b}', 'x: 1\nx: 2\npaths: "src/*.py"'):
+            with self.subTest(fields):
+                messages = self.frontmatter_messages(fields)
+                self.assertEqual(len(messages), 1)
+                self.assertIn("this tool cannot read", messages[0])
+                self.assertNotIn("\n", messages[0])
 
     def test_other_fields_do_not_break_a_good_rule(self):
         self.write("src/a.py", "")
@@ -266,7 +321,82 @@ class RootAnchorTest(ProjectCase):
         self.assertEqual(len(found), 2)
 
 
+class StartFilesTest(ProjectCase):
+    """The other places of a project file that loads at the start, and files that cannot be counted."""
+
+    def test_claude_md_in_dot_claude_counts_by_default(self):
+        self.write(".claude/CLAUDE.md", "12345")
+        for config in ("", 'always_loaded = ["CLAUDE.md"]'):
+            self.assertEqual(self.report(config)["total_chars"], len("# Project\n") + 5)
+
+    def test_claude_md_in_dot_claude_is_enough(self):
+        (self.root / "CLAUDE.md").unlink()
+        self.write(".claude/CLAUDE.md", "## Never\n")
+        result = self.run_with('must_stay_in_root = ["## Never"]')
+        self.assertEqual(result.code, 0, result.err)
+        self.assertIn(".claude/CLAUDE.md", result.out)
+
+    def test_claude_local_md_is_a_warning_and_is_not_counted(self):
+        self.write("CLAUDE.local.md", "x" * 50000)
+        result = self.run_with()
+        self.assertEqual(result.code, 0)
+        self.assertRegex(result.out, r"WARN .*CLAUDE\.local\.md.*always_loaded")
+        self.assertEqual(self.report()["total_chars"], len("# Project\n"))
+
+    def test_claude_local_md_in_always_loaded_is_counted(self):
+        self.write("CLAUDE.local.md", "12345")
+        result = self.report('always_loaded = ["CLAUDE.md", "CLAUDE.local.md"]')
+        self.assertEqual(result["total_chars"], len("# Project\n") + 5)
+        self.assertEqual(result["findings"], [])
+
+    def test_wrong_letter_case_of_claude_md_is_exit_2(self):
+        (self.root / "CLAUDE.md").unlink()
+        self.write("claude.md", "# Project\n")
+        result = self.run_with()
+        self.assertEqual(result.code, 2)
+        self.assertIn("claude.md", result.err)
+
+    def test_wrong_letter_case_in_dot_claude_is_exit_2(self):
+        self.write(".claude/claude.md", "12345")
+        self.assertEqual(self.run_with().code, 2)
+        (self.root / "CLAUDE.md").unlink()
+        self.assertEqual(self.run_with().code, 2)
+
+    def test_file_that_is_not_utf_8_fails(self):
+        self.write("CLAUDE.md", "@gone.md\n".encode("utf-16"))
+        self.write(".claude/rules/tone.md", "caf\u00e9".encode("latin-1"))
+        self.write(".claude/rules/more.md", "@gone.md\n".encode("utf-16-le"))
+        result = self.run_with()
+        self.assertEqual(result.code, 1)
+        self.assertEqual(result.out.count("FAIL  NOT_UTF8"), 3)
+
+
 class ImportTest(ProjectCase):
+    def test_import_with_the_wrong_letter_case_fails(self):
+        self.write("docs/a.md", "Guide.\n")
+        for target in ("Docs/a.md", "docs/A.md"):
+            with self.subTest(target):
+                self.write("CLAUDE.md", f"@{target}\n")
+                result = self.run_with()
+                self.assertEqual(result.code, 1)
+                self.assertRegex(result.out, r"IMPORT_NOT_FOUND .*docs/a\.md")
+
+    def test_import_inside_an_html_comment_is_followed(self):
+        self.write("CLAUDE.md", "<!--\n" "@gone.md\n-->\n")
+        self.assertIn("IMPORT_NOT_FOUND", self.run_with().out)
+
+    def test_package_name_outside_backticks_counts_as_an_import(self):
+        self.write("CLAUDE.md", "Add @types/node first.\n")
+        self.assertIn("IMPORT_NOT_FOUND", self.run_with().out)
+        self.write("CLAUDE.md", "Add `@types/node` first.\n")
+        self.assertEqual(self.run_with().code, 0)
+
+    def test_import_with_a_full_path_is_a_warning(self):
+        self.write("docs/a.md", "Guide.\n")
+        self.write("CLAUDE.md", f"@{(self.root / 'docs/a.md').as_posix()}\n".replace(" ", "\\ "))
+        result = self.run_with()
+        self.assertEqual((result.code, result.out.count("IMPORT_OUTSIDE")), (0, 1))
+
     def test_import_of_absent_file_fails(self):
         self.write("CLAUDE.md", "# Project\n\nSee @docs/gone.md for more.\n")
         result = self.run_with()
@@ -329,7 +459,7 @@ class ImportTest(ProjectCase):
 
 class OutputTest(ProjectCase):
     IDS = ["FILE_OVER_LIMIT", "TOTAL_OVER_BUDGET", "RULE_NO_PATHS", "FRONTMATTER_INVALID", "DEAD_PATTERN",
-           "ROOT_ANCHOR_MISSING", "IMPORT_NOT_FOUND", "IMPORT_BACKSLASH", "IMPORT_TOO_DEEP"]
+           "ROOT_ANCHOR_MISSING", "IMPORT_NOT_FOUND", "IMPORT_BACKSLASH", "IMPORT_TOO_DEEP", "NOT_UTF8"]
 
     def test_json_output_lists_each_check(self):
         self.write("CLAUDE.md", "@gone.md\n")

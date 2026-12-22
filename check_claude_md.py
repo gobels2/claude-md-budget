@@ -19,13 +19,14 @@ import tomllib
 from pathlib import Path
 
 CHECKS = ("FILE_OVER_LIMIT", "TOTAL_OVER_BUDGET", "RULE_NO_PATHS", "FRONTMATTER_INVALID", "DEAD_PATTERN",
-          "ROOT_ANCHOR_MISSING", "IMPORT_NOT_FOUND", "IMPORT_BACKSLASH", "IMPORT_TOO_DEEP")
+          "ROOT_ANCHOR_MISSING", "IMPORT_NOT_FOUND", "IMPORT_BACKSLASH", "IMPORT_TOO_DEEP", "NOT_UTF8")
 CONFIG_NAME = "claude-md-budget.toml"
+ROOT_FILE, OTHER_ROOT_FILE, LOCAL_FILE = "CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"
 DEFAULTS = {
     "max_file_chars": 40000,
     "max_total_chars": 0,
     "warn_lines": 200,
-    "always_loaded": ["CLAUDE.md"],
+    "always_loaded": [ROOT_FILE],
     "rules_dir": ".claude/rules",
     "require_paths": True,
     "always_on_rules": [],
@@ -39,13 +40,10 @@ class ConfigError(Exception):
     """The check cannot run. Exit code 2."""
 
 
-class FrontmatterError(Exception):
-    """The YAML between the --- lines does not parse."""
-
-
 # Config and files
 
 def load_config(path):
+    """The keys that the file sets, after a check of their names and types."""
     try:
         given = tomllib.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
@@ -59,27 +57,57 @@ def load_config(path):
             raise ConfigError(f"{path}: `{key}` must be of type {wanted}")
         if kind is int and value < 0:
             raise ConfigError(f"{path}: `{key}` cannot be negative")
-    config = {**DEFAULTS, **given}
-    if not config["always_loaded"]:
+    if given.get("always_loaded") == []:
         raise ConfigError(f"{path}: `always_loaded` needs at least one file")
-    return config
+    return given
 
 
 def read_text(path):
-    """The text as it is counted: decoded, no BOM, CRLF as LF."""
-    text = path.read_bytes().decode("utf-8", errors="replace")
+    """The text as it is counted: decoded, no BOM, CRLF as LF. None when the file is not UTF-8."""
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if "\0" in text:  # UTF-16 with no BOM
+        return None
     return text.removeprefix("\ufeff").replace("\r\n", "\n")
+
+
+def find_entry(root, path):
+    """The file or folder at `path` with its name as the disk has it, or None. `path` is inside root.
+
+    Windows opens a file whatever the letter case. Linux does not. This gives one answer on both."""
+    found = root
+    for part in path.relative_to(root).parts:
+        try:
+            names = sorted(os.listdir(found))
+        except OSError:
+            return None
+        if part not in names:
+            part = next((name for name in names if name.casefold() == part.casefold()), None)
+            if part is None:
+                return None
+        found = found / part
+    return found
+
+
+def same_name(path, entry):
+    return entry is not None and path.parts == entry.parts
 
 
 def project_files(root):
     """Paths with `/`, relative to root: the files that git tracks, or a walk of the tree when there is no git."""
-    try:
-        done = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True)
-        tracked = [name for name in done.stdout.decode("utf-8", "replace").split("\0") if name]
-    except OSError:
-        tracked = []
+    def git_list(*options):
+        try:
+            done = subprocess.run(["git", "-C", str(root), "ls-files", "-z", *options], capture_output=True)
+        except OSError:
+            return []
+        return [name for name in done.stdout.decode("utf-8", "replace").split("\0") if name]
+
+    tracked = git_list()
     if tracked:
-        return tracked
+        gone = set(git_list("--deleted"))
+        return [name for name in tracked if name not in gone]
     found = []
     for folder, subfolders, names in os.walk(root):
         subfolders[:] = [name for name in subfolders if name not in (".git", "node_modules")]
@@ -87,11 +115,32 @@ def project_files(root):
     return found
 
 
-# Frontmatter: the part of YAML that a rule file needs
+# Frontmatter: a strict reader for the plain part of YAML
 
 DOUBLE_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
 SINGLE_QUOTED = re.compile(r"'((?:[^']|'')*)'")
 YAML_ESCAPES = '0abtnvfre "/\\N_LPxuU'
+KEY = re.compile(r"""([^\s\[\]{},#&*!|>%@`"'].*?)[ ]*:(?=[ ]|$)""")
+CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\ufeff\ufffe\uffff]")
+
+
+class FrontmatterError(Exception):
+    """The YAML is broken, so Claude Code loads the rule as if it had no `paths`."""
+
+
+class NotReadError(FrontmatterError):
+    """The YAML can be valid, but this reader does not know the form. It never guesses a value."""
+
+    def __str__(self):
+        return f"this tool cannot read {super().__str__()}"
+
+
+def check_end(rest, text):
+    """Only a comment can follow the end of a value."""
+    if rest.startswith("#"):
+        raise NotReadError(f"a comment with no space before it: {text}")
+    if rest and not re.match(r"[ ]+#", rest):
+        raise FrontmatterError(f"text after the end of the value: {text}")
 
 
 def read_quoted(text):
@@ -99,51 +148,263 @@ def read_quoted(text):
     match = (DOUBLE_QUOTED if text[0] == '"' else SINGLE_QUOTED).match(text)
     if not match:
         raise FrontmatterError(f"the quote never closes: {text}")
-    value = match[1]
+    value, rest = match[1], text[match.end():]
+    if "\n" in value:
+        raise NotReadError(f"a quoted value on more than one line: {text}")
     if text[0] == "'":
-        return value.replace("''", "'"), text[match.end():]
+        return value.replace("''", "'"), rest
     for escape in re.findall(r"\\(.)", value):
         if escape not in YAML_ESCAPES:
             raise FrontmatterError(f"`\\{escape}` is not a YAML escape, use single quotes: {text}")
-    return re.sub(r"\\(.)", r"\1", value), text[match.end():]
+        if escape not in '"\\/':
+            raise NotReadError(f"the escape `\\{escape}`: {text}")
+    return re.sub(r"\\(.)", r"\1", value), rest
 
 
-def end_of_value(rest, text):
-    if rest.strip() and not re.match(r"\s+#", rest):
-        raise FrontmatterError(f"text after the end of the value: {text}")
-
-
-def read_scalar(text):
-    text = text.strip()
-    if text[:1] in ('"', "'"):
-        value, rest = read_quoted(text)
-        end_of_value(rest, text)
-        return value
-    value = re.split(r"(?:^|\s)#", text, maxsplit=1)[0].strip()
-    if value and value[0] in "*&!|>%@`{}[],":
-        raise FrontmatterError(f"a value that starts with `{value[0]}` needs quotes: {value}")
-    if re.search(r":(\s|$)", value):
+def read_plain(text):
+    """A value with no quotes, on one line."""
+    if text[0] in "*@`%],}":
+        raise FrontmatterError(f"a value that starts with `{text[0]}` needs quotes: {text}")
+    if text[0] in "&!" or re.match(r"[?](\s|$)", text) or text == "=":
+        raise NotReadError(f"a value that starts with `{text[0]}`: {text}")
+    if re.match(r"-(\s|$)", text):
+        raise FrontmatterError(f"a list item cannot be on the line of its key: {text}")
+    value = re.split(r"[ ]#", text, maxsplit=1)[0].rstrip()
+    if re.search(r":([ ]|$)", value):
         raise FrontmatterError(f"a value with a colon and a space needs quotes: {value}")
     return value
 
 
-def read_flow_list(text):
-    """Read `[a, "b"]`."""
-    items, rest = [], text[1:].lstrip()
-    while not rest.startswith("]"):
+class FlowReader:
+    """Read `[a, "b"]` and `{a: 1}`. The text can hold line breaks."""
+
+    def __init__(self, text):
+        self.text = text
+        self.at = 0
+
+    def rest(self):
+        """The text from the next character that is not a space."""
+        self.at += len(self.text[self.at:]) - len(self.text[self.at:].lstrip(" \n"))
+        return self.text[self.at:]
+
+    def value(self):
+        rest = self.rest()
+        if rest[:1] == "[":
+            return self.collection("]", self.value)
+        if rest[:1] == "{":
+            return dict(self.collection("}", self.pair))
+        return self.scalar()
+
+    def collection(self, close, read_item):
+        items = []
+        self.at += 1
+        while self.rest()[:1] != close:
+            items.append(read_item())
+            end = self.at
+            after = self.rest()[:1]
+            if after == ",":
+                self.at += 1
+            elif after and "\n" in self.text[end:self.at]:
+                raise NotReadError(f"a value of more than one line in a list or map: {self.text}")
+            elif after != close:
+                raise FrontmatterError(f"cannot find the `{close}` of a list or map. Put each value in quotes: "
+                                       f"{self.text}")
+        self.at += 1
+        return items
+
+    def pair(self):
+        key = self.scalar(end=r":(?=[ \n])")
+        if self.rest()[:1] != ":" or self.text[self.at + 1:self.at + 2] not in (" ", "\n"):
+            raise NotReadError(f"a map entry that is not `key: value`: {self.text}")
+        self.at += 1
+        if self.rest()[:1] in (",", "}"):
+            raise NotReadError(f"a map entry with no value: {self.text}")
+        return key, self.value()
+
+    def scalar(self, end="(?!)"):
+        rest = self.rest()
         if rest[:1] in ('"', "'"):
-            value, rest = read_quoted(rest)
-        else:
-            plain = re.match(r"[^,\[\]{}]*", rest)[0]
-            value, rest = read_scalar(plain), rest[len(plain):]
-        items.append(value)
-        rest = rest.lstrip()
-        if rest.startswith(","):
-            rest = rest[1:].lstrip()
-        elif not rest.startswith("]"):
-            raise FrontmatterError(f"cannot read the list, put each pattern in quotes: {text}")
-    end_of_value(rest[1:], text)
-    return items
+            value, left = read_quoted(rest)
+            self.at = len(self.text) - len(left)
+            return value
+        if rest[:1] == "#":
+            raise NotReadError(f"a comment inside a list or map: {self.text}")
+        plain = re.match(rf"(?:(?!{end})[^,\[\]{{}}\n])*", rest)[0]
+        if not plain.strip() or rest[len(plain):len(plain) + 1] in ("[", "{", ""):
+            raise FrontmatterError(f"a list or map does not close, or a value in it needs quotes: {self.text}")
+        self.at += len(plain)
+        if plain[0] in "#?:-" or re.search(r"[ ]#|:([ ]|$)|[?]", plain):
+            raise NotReadError(f"the value `{plain.strip()}` in a list or map. Put it in quotes: {self.text}")
+        return read_plain(plain.strip())
+
+
+class FrontmatterReader:
+    """Block maps, block lists, flow lists and maps, plain, quoted and block text. Other forms raise NotReadError."""
+
+    def __init__(self, lines):
+        self.lines = [line.rstrip(" ") for line in lines]
+        self.widths = [len(line) for line in lines]
+        self.at = 0
+        for line in self.lines:
+            if re.match(r"[ ]*\t", line):
+                raise FrontmatterError(f"the indent is a tab, YAML needs spaces: {line.strip()}")
+            if CONTROL.search(line):
+                raise NotReadError(f"a tab or a control character: {line.strip()}")
+            if re.match(r"(---|\.\.\.)([ ]|$)", line):
+                raise NotReadError(f"a second document: {line}")
+
+    def peek(self):
+        """(indent, text) of the next line that is not blank and not a comment, or (-1, "") at the end."""
+        while self.at < len(self.lines):
+            line = self.lines[self.at]
+            text = line.lstrip(" ")
+            if text and text[0] != "#":
+                return len(line) - len(text), text
+            self.at += 1
+        return -1, ""
+
+    def read(self):
+        indent, text = self.peek()
+        if not text:
+            return {}
+        if self.split_key(text) is None:
+            raise NotReadError(f"a line that is not `key: value`: {text}")
+        fields = self.map(indent)
+        if self.peek()[1]:
+            raise NotReadError(f"the indent of this line: {self.peek()[1]}")
+        return fields
+
+    @staticmethod
+    def split_key(text):
+        """(key, rest) for `key: rest`, or None."""
+        if text[0] in "\"'":
+            closed = (DOUBLE_QUOTED if text[0] == '"' else SINGLE_QUOTED).match(text)
+            if closed and re.match(r"[ ]*:([ ]|$)", text[closed.end():]):
+                key, rest = read_quoted(text)
+                return key, rest.lstrip(" ")[1:].strip(" ")
+            return None
+        match = KEY.match(text)
+        if not match or " #" in match[1] or re.match(r"[-?:]([ ]|$)", text):
+            return None
+        return match[1], text[match.end():].strip(" ")
+
+    def map(self, indent):
+        fields = {}
+        while self.peek()[0] == indent:
+            text = self.peek()[1]
+            pair = self.split_key(text)
+            if pair is None:
+                raise NotReadError(f"a line that is not `key: value`: {text}")
+            key, rest = pair
+            if key in fields or key == "<<":
+                raise NotReadError(f"the key `{key}`, it is there twice or has a special meaning")
+            self.at += 1
+            if rest and rest[0] != "#":
+                fields[key] = self.value(rest, indent)
+            else:
+                fields[key] = self.block(indent)
+        self.check_dedent(indent)
+        return fields
+
+    def list(self, indent):
+        items = []
+        while self.peek()[0] == indent and re.match(r"-([ ]|$)", self.peek()[1]):
+            text = self.peek()[1]
+            rest = text[1:].lstrip(" ")
+            if not rest or rest[0] == "#":
+                raise NotReadError("a `-` with nothing after it on the same line")
+            if re.match(r"-([ ]|$)", rest) or self.split_key(rest):
+                inner = indent + len(text) - len(rest)
+                self.lines[self.at] = " " * inner + rest  # a list or a map that starts on the line of the `-`
+                items.append(self.list(inner) if rest[0] == "-" else self.map(inner))
+            else:
+                self.at += 1
+                items.append(self.value(rest, indent))
+        self.check_dedent(indent)
+        return items
+
+    def check_dedent(self, indent):
+        if self.peek()[0] > indent:
+            raise NotReadError(f"the indent of this line: {self.peek()[1]}")
+
+    def block(self, parent):
+        """The value under a `key:` line. A list can have the same indent as its key."""
+        indent, text = self.peek()
+        is_item = re.match(r"-([ ]|$)", text)
+        if indent < parent or (indent == parent and not is_item):
+            return None
+        if is_item:
+            return self.list(indent)
+        if self.split_key(text):
+            return self.map(indent)
+        self.at += 1
+        return self.value(text, parent)
+
+    def value(self, text, parent):
+        """A value that starts with `text`. Its other lines have a larger indent than `parent`."""
+        if text[0] in "|>":
+            return self.block_text(text, parent)
+        if text[0] in "[{":
+            return self.flow(text, parent)
+        if text[0] in "\"'":
+            value, rest = read_quoted(self.with_open_quote(text))
+            check_end(rest, text)
+            return value
+        more = []
+        while self.at < len(self.lines):
+            line = self.lines[self.at]
+            if not line.strip() or line.lstrip()[0] == "#" or len(line) - len(line.lstrip()) <= parent:
+                break
+            more.append(line.strip())
+            self.at += 1
+        if more and any(" #" in line for line in [text, *more]):
+            raise NotReadError(f"a comment in a value of more than one line: {text}")
+        return read_plain(" ".join([text, *more]))
+
+    def with_open_quote(self, text):
+        """The text. When its quote closes on a later line, raise NotReadError and not "never closes"."""
+        closed = (DOUBLE_QUOTED if text[0] == '"' else SINGLE_QUOTED).match(text)
+        if not closed and any(text[0] in line for line in self.lines[self.at:]):
+            raise NotReadError(f"a quoted value that does not close on its line: {text}")
+        return text
+
+    def flow(self, text, parent):
+        """Add lines until the list or map closes."""
+        while True:
+            reader = FlowReader(text)
+            try:
+                value = reader.value()
+                break
+            except FrontmatterError:
+                line = self.lines[self.at] if self.at < len(self.lines) else ""
+                indent = len(line) - len(line.lstrip())
+                if not line or indent < parent or (indent == parent and line.strip()[0] not in "]}"):
+                    raise
+                text += "\n" + line.strip()
+                self.at += 1
+        rest = text[reader.at:]
+        check_end(rest, text)
+        return value
+
+    def block_text(self, text, parent):
+        """`|` keeps the line breaks, `>` makes them spaces."""
+        if not re.fullmatch(r"[|>][+-]?([ ]+#.*)?", text):
+            raise NotReadError(f"the block text header `{text}`")
+        found, first, blank_width = [], None, 0
+        while self.at < len(self.lines):
+            line = self.lines[self.at]
+            indent = len(line) - len(line.lstrip(" "))
+            if line.strip():
+                if indent <= parent:
+                    break
+                first = indent if first is None else first
+                if indent < first or blank_width > first:
+                    raise NotReadError(f"the indent of this line: {line.strip()}")
+            elif first is None:
+                blank_width = max(blank_width, self.widths[self.at])
+            found.append(line.strip(" "))
+            self.at += 1
+        return ("\n" if text[0] == "|" else " ").join(found).strip()
 
 
 def split_commas(text):
@@ -158,29 +419,6 @@ def split_commas(text):
     return [part.strip() for part in parts]
 
 
-def read_paths_value(value, more):
-    if value.startswith("#"):
-        value = ""
-    joined = " ".join([value, *(line.strip() for line in more)]).strip()
-    if value.startswith("["):
-        items = read_flow_list(joined)
-    elif value[:1] in ("|", ">"):
-        items = split_commas(" ".join(line.strip() for line in more))
-    elif value:
-        items = split_commas(read_scalar(joined))
-    else:
-        items, indents = [], set()
-        for line in more:
-            item = re.fullmatch(r"( *)-(?:\s+(.*))?", line)
-            if not item:
-                raise FrontmatterError(f"expected `- pattern` under `paths`: {line.strip()}")
-            indents.add(item[1])
-            items.append(read_scalar(item[2] or ""))
-        if len(indents) > 1:
-            raise FrontmatterError("the items under `paths` do not have the same indent")
-    return [item for item in items if item]
-
-
 def rule_paths(text):
     """The patterns of a rule file, or an empty list when it has none. Raises FrontmatterError."""
     lines = text.split("\n")
@@ -189,30 +427,15 @@ def rule_paths(text):
     end = next((n for n, line in enumerate(lines[1:], 1) if line.rstrip() == "---"), None)
     if end is None:
         raise FrontmatterError("the second `---` line is missing")
-    fields = {}
-    key = None
-    for line in lines[1:end]:
-        line = line.rstrip()
-        if not line or line.lstrip().startswith("#"):
-            continue
-        if "\t" in line[:len(line) - len(line.lstrip())]:
-            raise FrontmatterError(f"the indent is a tab, YAML needs spaces: {line.strip()}")
-        if line[0] in " ]" or re.match(r"-(\s|$)", line):
-            if key is None:
-                raise FrontmatterError(f"expected `key: value`: {line.strip()}")
-            fields[key][1].append(line)
-            continue
-        field = re.fullmatch(r"""["']?([^\s:"'][^:"']*?)["']?\s*:(?:\s+(.*))?""", line)
-        if not field:
-            raise FrontmatterError(f"expected `key: value`: {line}")
-        key = field[1]
-        if key in fields:
-            raise FrontmatterError(f"the key `{key}` is there twice")
-        fields[key] = (field[2] or "", [])
-    for name, (value, more) in fields.items():
-        if name != "paths" and value and value[0] not in "|>[{&!":
-            read_scalar(" ".join([value, *(line.strip() for line in more)]))
-    return read_paths_value(*fields["paths"]) if "paths" in fields else []
+    try:
+        paths = FrontmatterReader(lines[1:end]).read().get("paths")
+    except RecursionError:
+        raise NotReadError("lists or maps this deep") from None
+    if isinstance(paths, str):
+        paths = split_commas(paths)
+    if not isinstance(paths, (list, type(None))) or not all(isinstance(item, str) for item in paths or []):
+        raise NotReadError("`paths`: it must be a list of patterns or one text with commas")
+    return [item for item in paths or [] if item]
 
 
 # Glob patterns
@@ -343,9 +566,10 @@ def missing_anchors(text, anchors):
 # The checks
 
 class Report:
-    def __init__(self, root, config):
+    def __init__(self, root, given):
         self.root = root
-        self.config = config
+        self.config = {**DEFAULTS, **given}
+        self.rules_dir_is_set = "rules_dir" in given
         self.files = []
         self.findings = []
 
@@ -354,6 +578,13 @@ class Report:
 
     def name(self, path):
         return path.relative_to(self.root).as_posix() if path.is_relative_to(self.root) else str(path)
+
+    def read(self, path):
+        """The text of the file, or None after a NOT_UTF8 finding."""
+        text = read_text(path)
+        if text is None:
+            self.add("NOT_UTF8", self.name(path), "is not UTF-8 text, so it is not counted and not checked")
+        return text
 
     def measure(self, path, text, loads, **extra):
         name, limit = self.name(path), self.config["max_file_chars"]
@@ -374,31 +605,65 @@ class Report:
         return {check: "off" if off.get(check) else "fail" if check in failed else "pass" for check in CHECKS}
 
 
-def check_roots(report):
-    """The files of `always_loaded`. Returns {path: text}."""
-    texts, config = {}, report.config
-    for entry in config["always_loaded"]:
-        path = (report.root / entry).resolve()
+def root_files(report):
+    """The files of `always_loaded`, and .claude/CLAUDE.md when it exists."""
+    root, entries = report.root, list(report.config["always_loaded"])
+    if find_entry(root, root / OTHER_ROOT_FILE):
+        if ROOT_FILE in entries and not find_entry(root, root / ROOT_FILE):
+            entries.remove(ROOT_FILE)
+        entries.append(OTHER_ROOT_FILE)
+    for entry in entries:
+        path = Path(os.path.normpath(root / entry))
+        if path.is_relative_to(root):
+            found = find_entry(root, path)
+            if found and not same_name(path, found):
+                raise ConfigError(f"{path}: the name on the disk is `{report.name(found)}`. The letter case must match")
         if not path.is_file():
-            raise ConfigError(f"{report.root / entry}: no such file. If your CLAUDE.md is in another place, "
-                              f"for example .claude/CLAUDE.md, set `always_loaded` in {CONFIG_NAME}")
-        if path in texts:
+            raise ConfigError(f"{path}: no such file. If your CLAUDE.md is in another place, set `always_loaded` in "
+                              f"{CONFIG_NAME}")
+        yield path.resolve()
+
+
+def check_roots(report):
+    """The files that load at the start by their place. Returns {path: text}."""
+    config, paths = report.config, list(dict.fromkeys(root_files(report)))
+    texts = {}
+    for path in paths:
+        text = report.read(path)
+        if text is None:
             continue
-        texts[path] = read_text(path)
-        lines = report.measure(path, texts[path], "always")
+        texts[path] = text
+        lines = report.measure(path, text, "always")
         if lines > config["warn_lines"]:
             report.add("FILE_LONG", report.name(path), f"{lines} lines, over the target of {config['warn_lines']}",
                        level="warning")
-    first = next(iter(texts))
-    for anchor in missing_anchors(texts[first], config["must_stay_in_root"]):
-        report.add("ROOT_ANCHOR_MISSING", report.name(first), f"`{anchor}` is not in this file")
+    for anchor in missing_anchors(texts.get(paths[0], ""), config["must_stay_in_root"]):
+        report.add("ROOT_ANCHOR_MISSING", report.name(paths[0]), f"`{anchor}` is not in this file")
+    local = report.root / LOCAL_FILE
+    if find_entry(report.root, local) and local.resolve() not in paths:
+        report.add("LOCAL_NOT_COUNTED", LOCAL_FILE, "loads at the start on this computer and is not counted. To count "
+                                                    "it, add it to `always_loaded`", level="warning")
     return texts
+
+
+def find_rules_dir(report):
+    """The folder of the rules, or None when the project has none."""
+    wanted = Path(os.path.normpath(report.root / report.config["rules_dir"]))
+    found = find_entry(report.root, wanted) if wanted.is_relative_to(report.root) else wanted
+    if found and same_name(wanted, found) and found.is_dir():
+        return found.resolve()
+    if found or report.rules_dir_is_set:
+        hint = f" The name on the disk is `{report.name(found)}`" if found and found != wanted else ""
+        raise ConfigError(f"`rules_dir`: there is no folder {report.config['rules_dir']}.{hint}")
+    return None
 
 
 def check_rules(report):
     """The files of `rules_dir`. Returns {path: text} for the rules that load in every session."""
     config = report.config
-    rules_dir = (report.root / config["rules_dir"]).resolve()
+    rules_dir = find_rules_dir(report)
+    if rules_dir is None:
+        return {}
     base = next((folder.parent for folder in rules_dir.parents if folder.name == ".claude"), report.root)
     prefix = "" if base == report.root else report.name(base) + "/"
     rules = sorted(Path(folder) / name for folder, _, names in os.walk(rules_dir) for name in names
@@ -407,7 +672,9 @@ def check_rules(report):
     files = [name[len(prefix):] for name in names if name.startswith(prefix)]
     always = {}
     for path in rules:
-        text, name = read_text(path), report.name(path)
+        text, name = report.read(path), report.name(path)
+        if text is None:
+            continue
         try:
             patterns, error = rule_paths(text), None
         except FrontmatterError as problem:
@@ -416,12 +683,16 @@ def check_rules(report):
             report.measure(path, text, "on demand", paths=patterns)
             for pattern, matches in compile_patterns(patterns).items():
                 if not any(map(matches, files)):
-                    report.add("DEAD_PATTERN", name, f"`{pattern}` matches no file, so it never loads this rule")
+                    report.add("DEAD_PATTERN", name, f"`{pattern}` matches no file by this tool's reading of the "
+                                                     "pattern")
             continue
         always[path] = text
         report.measure(path, text, "always")
         if error:
-            report.add("FRONTMATTER_INVALID", name, f"{error}. The rule loads in every session")
+            effect = "It is counted as a rule with no `paths`" if isinstance(error, NotReadError) else \
+                "The rule loads in every session"
+            reason = " ".join(str(error).split())
+            report.add("FRONTMATTER_INVALID", name, f"{reason}. {effect}")
         elif config["require_paths"] and not {name, path.relative_to(rules_dir).as_posix()} & set(
                 config["always_on_rules"]):
             report.add("RULE_NO_PATHS", name, "no `paths`, so it loads in every session. Add `paths`, or list the "
@@ -440,10 +711,16 @@ def check_imports(report, texts):
             if "\\" in plain:
                 report.add("IMPORT_BACKSLASH", name, f"`@{target}` has backslashes, so it is not loaded. Use /", line)
                 continue
-            found = (path.parent / plain).resolve()
-            if plain.startswith("~") or not found.is_relative_to(report.root):
-                report.add("IMPORT_OUTSIDE", name, f"`@{target}` is outside the project: not read and not counted",
-                           line, level="warning")
+            wanted = Path(os.path.normpath(path.parent / plain))
+            full_path = re.match(r"~|/|[A-Za-z]:", plain)
+            entry = None if full_path or not wanted.is_relative_to(report.root) else find_entry(report.root, wanted)
+            found = entry.resolve() if entry else wanted
+            if full_path or not found.is_relative_to(report.root):
+                report.add("IMPORT_OUTSIDE", name, f"`@{target}` is outside the project or a full path: not read and "
+                                                   "not counted", line, level="warning")
+            elif entry and entry.is_file() and not same_name(wanted, entry):
+                report.add("IMPORT_NOT_FOUND", name, f"`@{target}`: the name on the disk is `{report.name(entry)}`. "
+                                                     "The letter case must match", line)
             elif not found.is_file():
                 if "/" in plain or "." in plain:  # a single word such as @ana is a mention
                     report.add("IMPORT_NOT_FOUND", name, f"`@{target}` is not a file. If it is not an import, put it "
@@ -454,17 +731,20 @@ def check_imports(report, texts):
                     report.add("IMPORT_TOO_DEEP", name, f"`@{target}` ({report.name(found)}) is hop {hops + 1}, "
                                                         f"imports load up to hop {MAX_HOPS}", line)
                     continue
-                imported = read_text(found)
+                imported = report.read(found)
+                if imported is None:
+                    continue
                 report.measure(found, imported, "always", imported_by=name)
                 queue.append((found, imported, hops + 1))
 
 
-def check(root, config):
-    report = Report(Path(root).resolve(), config)
+def check(root, given):
+    """Run all checks. `given` holds the config keys that are set, the others have their default."""
+    report = Report(Path(root).resolve(), given)
     texts = check_roots(report)
     texts.update(check_rules(report))
     check_imports(report, texts)
-    budget = config["max_total_chars"]
+    budget = report.config["max_total_chars"]
     if budget and report.total() > budget:
         report.add("TOTAL_OVER_BUDGET", None, f"{report.total()} characters load in every session, the budget is "
                                               f"{budget}")
@@ -523,7 +803,7 @@ def main(argv=None):
     try:
         default = Path(args.root) / CONFIG_NAME
         source = args.config or (default if default.is_file() else None)
-        report = check(args.root, load_config(source) if source else dict(DEFAULTS))
+        report = check(args.root, load_config(source) if source else {})
     except ConfigError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
