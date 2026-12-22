@@ -192,15 +192,15 @@ Copie o [claude-md-budget.example.toml](claude-md-budget.example.toml) para a ra
 
 Mais duas linhas são avisos: `FILE_LONG` para o `warn_lines`, e `IMPORT_OUTSIDE` para um import que sai do projeto, como `@~/.claude/mine.md`. A ferramenta não lê esse arquivo e não conta os caracteres dele.
 
-## O que ele não faz
+## O que ela não faz
 
-- Ele conta caracteres, e não tokens.
-- Ele vê um projeto. Ele não vê os seus arquivos de usuário em `~/.claude`, um arquivo de política da empresa ou um `CLAUDE.md` em uma pasta acima.
-- Ele não procura um `CLAUDE.md` ou um `.claude/rules/` em subpastas. Para esses, rode de novo com outro `--root`.
-- Ele não segue imports dentro de uma regra que tem `paths`.
-- Ele não segue uma pasta em `.claude/rules/` que é um link simbólico.
-- Ele lê a parte do YAML que uma regra precisa, e não o YAML inteiro.
-- Ele não sabe se o Claude carregou uma regra. O [hook `InstructionsLoaded`](https://code.claude.com/docs/en/hooks#instructionsloaded) registra isso.
+- Ela conta caracteres, e não tokens.
+- Ela vê um projeto. Ela não vê os seus arquivos de usuário em `~/.claude`, um arquivo de política da empresa ou um `CLAUDE.md` em uma pasta acima.
+- Ela não procura um `CLAUDE.md` ou um `.claude/rules/` em subpastas. Para esses, rode de novo com outro `--root`.
+- Ela não segue imports dentro de uma regra que tem `paths`.
+- Ela não segue uma pasta em `.claude/rules/` que é um link simbólico.
+- Ela lê a parte do YAML que uma regra precisa, e não o YAML inteiro.
+- Ela não sabe se o Claude carregou uma regra. O [hook `InstructionsLoaded`](https://code.claude.com/docs/en/hooks#instructionsloaded) registra isso.
 - Alguns detalhes não estão documentados, e a ferramenta fica com a leitura mais rígida. Um padrão que só diz o nome de uma pasta, como `src/api`, não encontra nenhum arquivo: escreva `src/api/**/*`. Maiúsculas e minúsculas precisam ser iguais. Um import só conta no começo de uma linha ou depois de um espaço, e um ponto ou vírgula no fim dele é ignorado.
 
 ## Como funciona
