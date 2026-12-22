@@ -209,9 +209,10 @@ Escreva o nome de um pacote, como `@types/node`, entre crases. Sem as crases ele
 - Ela não segue imports dentro de uma regra que tem `paths`.
 - Ela não segue uma pasta em `.claude/rules/` que é um link simbólico.
 - Ela não lê o YAML inteiro. Ela lê mapas, listas, texto entre aspas e texto em bloco. Em outra forma, ela falha com "this tool cannot read" (esta ferramenta não consegue ler), mesmo quando o YAML é válido. Exemplos:
-  - Uma âncora, uma tag, a chave de junção `<<`, ou uma chave repetida.
-  - Um item de lista na linha depois do `-`, um texto entre aspas em mais de uma linha, ou um escape como `\x41`.
-  - Dentro de `[ ]` ou `{ }`: um comentário, um valor em mais de uma linha, um `chave: valor` em uma lista, ou uma linha que não tem mais recuo que o nome do campo. O `]` ou `}` que fecha pode ter o mesmo recuo do campo.
+  - Uma âncora, uma tag, a chave de junção `<<`, uma chave complexa (`? chave`), ou uma chave repetida.
+  - Um item de lista na linha depois do `-`, um texto entre aspas em mais de uma linha, ou um escape entre aspas duplas, como `\n` ou `\x41`.
+  - Texto sem aspas em mais de uma linha com uma linha em branco no meio, um tab dentro de um texto em bloco ou de um comentário, ou um cabeçalho de bloco com número, como `|2`.
+  - Dentro de `[ ]` ou `{ }`: um comentário, um valor em mais de uma linha, um `chave: valor` em uma lista, um valor que começa com `-` sem aspas, uma entrada de mapa sem valor (`{a, b}`), um mapa sem espaço depois dos dois-pontos (`{"a":1}`), ou uma linha que não tem mais recuo que o nome do campo. O `]` ou `}` que fecha pode ter o mesmo recuo do campo.
 - Ela não sabe se o Claude carregou uma regra. O [hook `InstructionsLoaded`](https://code.claude.com/docs/en/hooks#instructionsloaded) registra isso.
 - Alguns detalhes não estão documentados. A ferramenta escolhe uma leitura, e o Claude Code pode ser diferente:
   - Um padrão que só diz o nome de uma pasta, como `src/api`, não encontra nenhum arquivo. Escreva `src/api/**/*`.
