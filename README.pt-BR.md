@@ -198,7 +198,7 @@ Mais três linhas são avisos:
 - `IMPORT_OUTSIDE`: um import sai do projeto ou tem um caminho completo, como `@~/.claude/mine.md`. A ferramenta não lê esse arquivo e não conta os caracteres dele.
 - `LOCAL_NOT_COUNTED`: existe um `CLAUDE.local.md`, e ele não está em `always_loaded`.
 
-Escreva o nome de um pacote, como `@types/node`, entre crases. Sem as crases ele tem a forma de um import, porque [só o que está em código fica de fora da leitura de imports](https://code.claude.com/docs/en/memory#import-additional-files), e a checagem falha com `IMPORT_NOT_FOUND`.
+Escreva o nome de um pacote, como `@types/node`, entre crases. Sem as crases ele tem a forma de um import, porque [a leitura de imports pula o que está em código](https://code.claude.com/docs/en/memory#import-additional-files), e a checagem falha com `IMPORT_NOT_FOUND`.
 
 ## O que ela não faz
 
@@ -208,7 +208,7 @@ Escreva o nome de um pacote, como `@types/node`, entre crases. Sem as crases ele
 - Ela não procura um `CLAUDE.md` ou um `.claude/rules/` em subpastas. Para esses, rode de novo com outro `--root`.
 - Ela não segue imports dentro de uma regra que tem `paths`.
 - Ela não segue uma pasta em `.claude/rules/` que é um link simbólico.
-- Ela não lê o YAML inteiro. Ela lê mapas, listas, texto entre aspas e texto em bloco. Em outra forma, ela falha com "this tool cannot read" (esta ferramenta não consegue ler), mesmo quando o YAML é válido. Exemplos: uma âncora, uma tag, uma chave repetida, um item de lista na linha depois do `-`, e um escape como `\x41`.
+- Ela não lê o YAML inteiro. Ela lê mapas, listas, texto entre aspas e texto em bloco. Em outra forma, ela falha com "this tool cannot read" (esta ferramenta não consegue ler), mesmo quando o YAML é válido. Exemplos: uma âncora, uma tag, uma chave repetida, um item de lista na linha depois do `-`, uma linha vazia dentro de `[ ]`, e um escape como `\x41`.
 - Ela não sabe se o Claude carregou uma regra. O [hook `InstructionsLoaded`](https://code.claude.com/docs/en/hooks#instructionsloaded) registra isso.
 - Alguns detalhes não estão documentados. A ferramenta escolhe uma leitura, e o Claude Code pode ser diferente:
   - Um padrão que só diz o nome de uma pasta, como `src/api`, não encontra nenhum arquivo. Escreva `src/api/**/*`.

@@ -162,8 +162,8 @@ def read_quoted(text):
 
 
 def read_plain(text):
-    """A value with no quotes, on one line."""
-    if text[0] in "*@`%],}":
+    """A value with no quotes, on one line. None for a YAML null."""
+    if text[0] in "*@`%],}|>":
         raise FrontmatterError(f"a value that starts with `{text[0]}` needs quotes: {text}")
     if text[0] in "&!" or re.match(r"[?](\s|$)", text) or text == "=":
         raise NotReadError(f"a value that starts with `{text[0]}`: {text}")
@@ -172,7 +172,7 @@ def read_plain(text):
     value = re.split(r"[ ]#", text, maxsplit=1)[0].rstrip()
     if re.search(r":([ ]|$)", value):
         raise FrontmatterError(f"a value with a colon and a space needs quotes: {value}")
-    return value
+    return None if value in ("~", "null", "Null", "NULL") else value
 
 
 class FlowReader:
@@ -204,8 +204,8 @@ class FlowReader:
             after = self.rest()[:1]
             if after == ",":
                 self.at += 1
-            elif after and "\n" in self.text[end:self.at]:
-                raise NotReadError(f"a value of more than one line in a list or map: {self.text}")
+            elif after in ("#", ":") or (after and "\n" in self.text[end:self.at]):
+                raise NotReadError(f"a comment, a `:` or a value of more than one line in a list or map: {self.text}")
             elif after != close:
                 raise FrontmatterError(f"cannot find the `{close}` of a list or map. Put each value in quotes: "
                                        f"{self.text}")
@@ -214,7 +214,9 @@ class FlowReader:
 
     def pair(self):
         key = self.scalar(end=r":(?=[ \n])")
-        if self.rest()[:1] != ":" or self.text[self.at + 1:self.at + 2] not in (" ", "\n"):
+        end = self.at
+        colon = re.match(r":[ \n]", self.rest())
+        if not colon or "\n" in self.text[end:self.at]:
             raise NotReadError(f"a map entry that is not `key: value`: {self.text}")
         self.at += 1
         if self.rest()[:1] in (",", "}"):
@@ -227,8 +229,8 @@ class FlowReader:
             value, left = read_quoted(rest)
             self.at = len(self.text) - len(left)
             return value
-        if rest[:1] == "#":
-            raise NotReadError(f"a comment inside a list or map: {self.text}")
+        if rest[:1] in ("#", "&", "!", "?"):
+            raise NotReadError(f"a value that starts with `{rest[0]}` in a list or map: {self.text}")
         plain = re.match(rf"(?:(?!{end})[^,\[\]{{}}\n])*", rest)[0]
         if not plain.strip() or rest[len(plain):len(plain) + 1] in ("[", "{", ""):
             raise FrontmatterError(f"a list or map does not close, or a value in it needs quotes: {self.text}")
@@ -379,6 +381,9 @@ class FrontmatterReader:
                 line = self.lines[self.at] if self.at < len(self.lines) else ""
                 indent = len(line) - len(line.lstrip())
                 if not line or indent < parent or (indent == parent and line.strip()[0] not in "]}"):
+                    close = "]" if text[0] == "[" else "}"
+                    if any(close in later for later in self.lines[self.at:]):
+                        raise NotReadError(f"a list or map with an empty line or a line with no indent: {text}")
                     raise
                 text += "\n" + line.strip()
                 self.at += 1

@@ -131,12 +131,14 @@ class SizeTest(ProjectCase):
 class RuleTest(ProjectCase):
     def test_rule_without_paths_fails(self):
         for text in ("Be kind.\n", "---\ndescription: tone\n---\nBe kind.\n", "---\npaths: []\n---\nBe kind.\n",
-                     "---\npaths:\n---\nBe kind.\n"):
+                     "---\npaths:\n---\nBe kind.\n", "---\npaths: ~\n---\nBe kind.\n",
+                     "---\npaths: null\n---\nBe kind.\n"):
             with self.subTest(text):
                 self.write(".claude/rules/tone.md", text)
                 result = self.run_with()
                 self.assertEqual(result.code, 1)
                 self.assertIn("RULE_NO_PATHS", result.out)
+                self.assertNotIn("DEAD_PATTERN", result.out)
                 self.assertIn(".claude/rules/tone.md", result.out)
 
     def test_rule_listed_in_always_on_passes_and_counts_in_the_total(self):
@@ -253,9 +255,23 @@ class RuleTest(ProjectCase):
             with self.subTest(fields):
                 self.assertEqual(self.frontmatter_messages(fields + '\npaths:\n  - "src/*.py"'), [])
 
+    def test_plain_value_in_a_list_or_map_cannot_start_with_a_block_sign(self):
+        for field in ("engines: {node: >=18}", "python: [>=3.11]", "python: [>=3.11, <4]", "x: [|a]", "x: {>a: 1}"):
+            with self.subTest(field):
+                messages = self.frontmatter_messages(field + '\npaths:\n  - "src/*.py"')
+                self.assertEqual(len(messages), 1)
+                self.assertIn("needs quotes", messages[0])
+
+    def test_list_that_never_closes_is_named_as_broken(self):
+        messages = self.frontmatter_messages('tags: [a, b\npaths:\n  - "src/*.py"')
+        self.assertIn("The rule loads in every session", messages[0])
+
     def test_yaml_that_the_tool_cannot_read_is_never_passed(self):
         for fields in ('paths:\n  -\n    "src/*.py"', 'paths: "src/\\x41.py"', 'x: &a b\npaths: "src/*.py"',
-                       'x: !tag b\npaths: "src/*.py"', "x: " + "[" * 5000, 'x: [a\n  b]\npaths: "src/*.py"', 'paths: {a: b}', 'x: 1\nx: 2\npaths: "src/*.py"'):
+                       'x: !tag b\npaths: "src/*.py"', "x: " + "[" * 5000, 'x: [a\n  b]\npaths: "src/*.py"',
+                       'x: {a\n  : 1}\npaths: "src/*.py"', 'x: {"a"\n  : 1}\npaths: "src/*.py"',
+                       'paths: [\n  "src/*.py",\n\n  "src/a.*"\n]', 'x: [a,\nb]\npaths: "src/*.py"',
+                       'paths: {a: b}', 'x: 1\nx: 2\npaths: "src/*.py"'):
             with self.subTest(fields):
                 messages = self.frontmatter_messages(fields)
                 self.assertEqual(len(messages), 1)
